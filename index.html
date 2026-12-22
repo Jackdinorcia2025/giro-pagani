@@ -193,6 +193,9 @@ label.small{font-size:11px; color:var(--text-muted); text-transform:uppercase; l
       <button class="bulk-btn" id="btnClearAll">&#8635; Azzera tutte</button>
       <button class="bulk-btn" id="btnHomeToggle">&#127968; Casa</button>
     </div>
+    <div class="bulk-row" id="backlogRow" style="display:none;">
+      <button class="bulk-btn" id="btnBacklog">Importa arretrati</button>
+    </div>
   </header>
 
   <main id="mainContent"></main>
@@ -239,6 +242,17 @@ label.small{font-size:11px; color:var(--text-muted); text-transform:uppercase; l
       </div>
       <button class="confirm-btn" id="btnAddManual">Aggiungi al giro</button>
     </div>
+  </div>
+</div>
+
+<!-- ARRETRATI SHEET -->
+<div class="sheet-overlay" id="backlogOverlay">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">Arretrati da importare</div>
+    <button class="confirm-btn secondary-btn" id="btnBacklogAll" style="margin-bottom:12px;">Seleziona tutte</button>
+    <div id="backlogList"></div>
+    <button class="confirm-btn" id="btnBacklogImport" style="margin-top:12px;">Importa in questa giornata</button>
   </div>
 </div>
 
@@ -473,10 +487,14 @@ function defaultVisitsFor(date){
 }
 
 let currentDayAutoOptimized = false;
+let currentDayMoved = {};        // id tappa -> data in cui è stata spostata
+let currentDayMovedExtras = [];  // extra spostati: conservati per poterli ripristinare
 
 async function initDayState(date){
   const saved = await loadDay(date);
   const base = defaultVisitsFor(date);
+  currentDayMoved = (saved && saved.moved) || {};
+  currentDayMovedExtras = ((saved && saved.extras) || []).filter(e=>currentDayMoved[e.id]);
   if (!saved){
     currentStops = base.map(s=>({...s, done:false}));
     currentDayAutoOptimized = false;
@@ -494,7 +512,8 @@ async function initDayState(date){
   });
   let order = saved.order && saved.order.length ? saved.order.filter(id=>byId[id]) : Object.keys(byId);
   // include any base visit not yet in order (newly appeared)
-  base.forEach(s=>{ if(!order.includes(s.id)) order.push(s.id); });
+  Object.keys(byId).forEach(id=>{ if(!order.includes(id)) order.push(id); });
+  order = order.filter(id=>!currentDayMoved[id]);
   currentStops = order.map(id=>({...byId[id], done: !!(saved.done && saved.done[id])}));
   currentDayAutoOptimized = !!saved.autoOptimized;
   currentDayHome = (saved.homeAdded !== undefined) ? !!saved.homeAdded : !!HOME_SETTINGS.enabled;
@@ -506,7 +525,12 @@ async function persistCurrent(){
   const extras = relevant.filter(s=>s.kind!=='visit').map(s=>{ const {done, ...rest} = s; return rest; });
   const done = {};
   relevant.forEach(s=>{ if(s.done) done[s.id]=true; });
-  await saveDay(date, {order: relevant.map(s=>s.id), done, extras, autoOptimized: currentDayAutoOptimized, homeAdded: currentDayHome});
+  const prev = (await loadDay(date)) || {};
+  // non perdere le spunte di visite non più presenti nel programma caricato
+  const present = new Set(relevant.map(s=>s.id));
+  (prev.snapshot||[]).forEach(v=>{ if(!present.has(v.id) && prev.done && prev.done[v.id]) done[v.id]=true; });
+  const hidden = currentDayMovedExtras.filter(e=>!present.has(e.id));
+  await saveDay(date, {order: relevant.map(s=>s.id), done, extras: extras.concat(hidden), moved: currentDayMoved, snapshot: prev.snapshot, autoOptimized: currentDayAutoOptimized, homeAdded: currentDayHome});
 }
 
 // Automatically runs the optimizer from the current GPS position the first
@@ -531,6 +555,105 @@ async function maybeAutoOptimize(){
   );
 }
 
+// ---------- arretrati ----------
+const BACKLOG_DAYS = 90;
+
+function shortDate(s){ const d=parseDate(s); return `${d.getDate()}/${d.getMonth()+1}`; }
+
+// Tappe non fatte e non già spostate, delle giornate precedenti a quella
+// aperta (mai oltre ieri rispetto a oggi, se si guarda un giorno futuro:
+// oggi compreso, perché è ciò che sta restando indietro).
+async function collectBacklog(target){
+  const out = [];
+  const today = fmtDate(new Date());
+  const d = new Date();
+  d.setDate(d.getDate()-BACKLOG_DAYS);
+  for (let date=fmtDate(d); date<target && date<=today; d.setDate(d.getDate()+1), date=fmtDate(d)){
+    const saved = await loadDay(date);
+    let base = defaultVisitsFor(date);
+    if (!base.length && saved && saved.snapshot) base = saved.snapshot;
+    const byId = {};
+    base.forEach(s=>byId[s.id]=s);
+    ((saved && saved.extras) || []).forEach(e=>byId[e.id]=e);
+    const stops = Object.values(byId).filter(s=>
+      !(saved && saved.done && saved.done[s.id]) && !(saved && saved.moved && saved.moved[s.id]));
+    if (stops.length) out.push({date, opened: !!saved, stops});
+  }
+  return out.reverse(); // le più recenti in alto
+}
+
+let backlogRequest = 0;
+async function refreshBacklogButton(){
+  const req = ++backlogRequest;
+  const groups = await collectBacklog(currentDate);
+  if (req !== backlogRequest) return;
+  const here = new Set(currentStops.map(s=>s.id));
+  const ids = new Set();
+  groups.forEach(g=>g.stops.forEach(s=>{ if(!here.has(s.id)) ids.add(s.id); }));
+  document.getElementById('backlogRow').style.display = ids.size ? '' : 'none';
+  document.getElementById('btnBacklog').textContent = `Importa arretrati (${ids.size})`;
+}
+
+let backlogItems = [];
+async function openBacklog(){
+  const groups = await collectBacklog(currentDate);
+  const here = new Set(currentStops.map(s=>s.id));
+  backlogItems = [];
+  document.getElementById('backlogList').innerHTML = groups.map(g=>{
+    const rows = g.stops.map(stop=>{
+      const present = here.has(stop.id);
+      const i = backlogItems.push({date:g.date, stop}) - 1;
+      const info = [stop.comune, stop.odl_type, present ? 'già in questa giornata' : ''].filter(Boolean).join(' · ');
+      return `<label class="result-item">
+        <div><div class="result-name">${escapeHtml(stop.nome||'Punto senza nome')}</div><div class="result-comune">${escapeHtml(info)}</div></div>
+        <input type="checkbox" data-idx="${i}" ${present?'disabled':''} style="width:22px;height:22px;flex:none;">
+      </label>`;
+    }).join('');
+    return `<label class="small">${humanDay(g.date)} ${humanFull(g.date)}${g.opened?'':' · giornata mai aperta'}</label>${rows}`;
+  }).join('') || '<div class="no-results">Nessun arretrato</div>';
+  document.getElementById('backlogOverlay').classList.add('open');
+}
+function closeBacklog(){ document.getElementById('backlogOverlay').classList.remove('open'); }
+
+async function importBacklog(){
+  const picked = [...document.querySelectorAll('#backlogList input:checked')].map(c=>backlogItems[+c.dataset.idx]);
+  if (!picked.length){ showToast('Seleziona almeno una tappa'); return; }
+  const target = currentDate;
+  let added = 0;
+  for (const {date, stop} of picked){
+    // stesso impianto scelto da due date: entra una volta, l'altra resta in arretrato
+    if (currentStops.some(s=>s.id===stop.id)) continue;
+    const {done, ...data} = stop;
+    currentStops.push({...data, kind: stop.kind==='visit' ? 'carried' : stop.kind,
+      from: stop.from || date, prev: date, done:false});
+    delete currentDayMoved[stop.id];
+    currentDayMovedExtras = currentDayMovedExtras.filter(e=>e.id!==stop.id);
+    added++;
+  }
+  currentDayAutoOptimized = false;
+  render();
+  await persistCurrent();
+  // solo dopo aver salvato la destinazione si toglie dalla giornata di origine
+  for (const {date, stop} of picked){
+    const item = currentStops.find(s=>s.id===stop.id && s.prev===date);
+    if (!item) continue;
+    const saved = (await loadDay(date)) || {order:[], done:{}, extras:[], autoOptimized:false, homeAdded:!!HOME_SETTINGS.enabled};
+    saved.moved = {...saved.moved, [stop.id]: target};
+    await saveDay(date, saved);
+  }
+  closeBacklog();
+  render();
+  showToast(added===1 ? '1 tappa importata' : `${added} tappe importate`);
+}
+
+// Togliendo una tappa importata, torna tra gli arretrati del giorno da cui veniva.
+async function restoreToSource(stop){
+  const saved = await loadDay(stop.prev);
+  if (!saved || !saved.moved) return;
+  delete saved.moved[stop.id];
+  await saveDay(stop.prev, saved);
+}
+
 // ---------- rendering ----------
 function tipoLabel(t){
   if(!t) return '';
@@ -547,6 +670,7 @@ function tipoClass(t){
 
 function render(){
   ensureHomeStop();
+  refreshBacklogButton();
   const btnHome = document.getElementById('btnHomeToggle');
   if (btnHome) btnHome.innerHTML = currentDayHome ? '\u{1F3E0} Togli casa' : '\u{1F3E0} Aggiungi casa';
   document.getElementById('dateDay').textContent = humanDay(currentDate);
@@ -602,7 +726,8 @@ function stopHtml(s,i){
     if(s.tipo) badges.push(`<span class="badge ${tipoClass(s.tipo)}">${tipoLabel(s.tipo)}</span>`);
     if(s.odl_type) badges.push(`<span class="badge">${s.odl_type}</span>`);
     if(s.durata) badges.push(`<span class="badge durata">${s.durata} min</span>`);
-    if(s.kind!=='visit') badges.push(`<span class="badge amber">Extra</span>`);
+    if(s.from) badges.push(`<span class="badge amber">Dal ${shortDate(s.from)}</span>`);
+    else if(s.kind!=='visit') badges.push(`<span class="badge amber">Extra</span>`);
     if(!s.lat) badges.push(`<span class="badge">Senza coordinate</span>`);
   }
 
@@ -650,9 +775,10 @@ async function moveStop(i,dir){
   await persistCurrent();
 }
 async function removeStop(i){
-  currentStops.splice(i,1);
-  render();
+  const [gone] = currentStops.splice(i,1);
   await persistCurrent();
+  if (gone.prev) await restoreToSource(gone);
+  render();
 }
 
 // Registra la posizione GPS attuale per una tappa che non ha coordinate.
@@ -676,7 +802,7 @@ async function saveCoordsHere(stopId){
       currentStops[idx] = {...stop, lat, lon};
 
       let sapId = null;
-      if (stop.kind === 'visit' && typeof stop.id === 'string' && stop.id.startsWith('visit:')){
+      if ((stop.kind === 'visit' || stop.kind === 'carried') && typeof stop.id === 'string' && stop.id.startsWith('visit:')){
         sapId = stop.id.slice('visit:'.length);
       } else if (typeof stop.id === 'string' && stop.id.startsWith('cat:')){
         sapId = stop.id.slice('cat:'.length);
@@ -1118,6 +1244,10 @@ document.getElementById('btnClearAll').addEventListener('click', async ()=>{
   showToast(`Azzerate ${fatte} tappe: ora sono tutte da fare`);
 });
 document.getElementById('btnNavAll').addEventListener('click', navigateAll);
+document.getElementById('btnBacklog').addEventListener('click', openBacklog);
+document.getElementById('btnBacklogImport').addEventListener('click', importBacklog);
+document.getElementById('btnBacklogAll').addEventListener('click', ()=>document.querySelectorAll('#backlogList input:not(:disabled)').forEach(c=>c.checked=true));
+document.getElementById('backlogOverlay').addEventListener('click', (e)=>{ if(e.target.id==='backlogOverlay') closeBacklog(); });
 document.getElementById('legsOverlay').addEventListener('click', (e)=>{ if(e.target.id==='legsOverlay') closeLegsSheet(); });
 document.getElementById('btnCloseLegs').addEventListener('click', closeLegsSheet);
 document.getElementById('modeNearFar').addEventListener('click', ()=>setRouteMode('near-far'));
@@ -1319,6 +1449,13 @@ async function handleExcelFile(file){
     const newAna = parseAnagraficaSheet(anaRows);
     if (newGiro.length===0) throw new Error('Il foglio "Giro mensile" non contiene visite valide.');
 
+    const today = fmtDate(new Date());
+    for (const date of new Set(VISITS.map(v=>v.date))){
+      if (date > today) continue;
+      const saved = (await loadDay(date)) || {order:[], done:{}, extras:[], autoOptimized:false, homeAdded:!!HOME_SETTINGS.enabled};
+      saved.snapshot = defaultVisitsFor(date);
+      await saveDay(date, saved);
+    }
     RAW_GIRO = newGiro;
     RAW_ANAGRAFICA = newAna;
     await storageAdapter.set('raw_giro', JSON.stringify(RAW_GIRO), false);
